@@ -8,6 +8,7 @@ import (
 
 type cacheInfoLocked struct {
 	cacheInfo
+
 	mu sync.Mutex
 }
 
