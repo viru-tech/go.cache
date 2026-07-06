@@ -2,6 +2,7 @@ package go_cache
 
 import (
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,7 +15,7 @@ func TestBackgroundWatcherRunUpdate(t *testing.T) {
 	t.Run("ok", func(t *testing.T) {
 		t.Parallel()
 
-		operationCall := make(chan struct{})
+		operationCall := make(chan struct{}, 1)
 
 		s := NewBackgroundWatcher()
 		err := s.RunUpdate(&UpdateConfig{
@@ -22,13 +23,23 @@ func TestBackgroundWatcherRunUpdate(t *testing.T) {
 			Every:           10 * time.Millisecond,
 			BackoffDuration: 100 * time.Millisecond,
 			Operation: func() error {
-				operationCall <- struct{}{}
+				select {
+				case operationCall <- struct{}{}:
+				default:
+				}
 				return nil
 			},
 		}, false)
 		require.NoError(t, err)
 
-		<-operationCall
+		require.Eventually(t, func() bool {
+			select {
+			case <-operationCall:
+				return true
+			default:
+				return false
+			}
+		}, time.Second, 10*time.Millisecond)
 		s.Close()
 
 		s.cacheInfo.mu.Lock()
@@ -40,9 +51,9 @@ func TestBackgroundWatcherRunUpdate(t *testing.T) {
 	t.Run("retry", func(t *testing.T) {
 		t.Parallel()
 
-		operationCall := make(chan struct{})
+		operationCall := make(chan struct{}, 1)
 
-		attempts := make(chan error, 3)
+		var attempts atomic.Int32
 
 		s := NewBackgroundWatcher()
 		err := s.RunUpdate(&UpdateConfig{
@@ -50,22 +61,29 @@ func TestBackgroundWatcherRunUpdate(t *testing.T) {
 			Every:           10 * time.Millisecond,
 			BackoffDuration: 100 * time.Millisecond,
 			Operation: func() error {
-				if len(attempts) < 3 {
-					err := errors.New("error test")
-					attempts <- err
-					return err
+				if attempts.Add(1) <= 3 {
+					return errors.New("error test")
 				}
 
-				operationCall <- struct{}{}
+				select {
+				case operationCall <- struct{}{}:
+				default:
+				}
 				return nil
 			},
 		}, false)
 		require.NoError(t, err)
 
-		<-operationCall
-		require.Len(t, attempts, 3)
+		require.Eventually(t, func() bool {
+			select {
+			case <-operationCall:
+				return true
+			default:
+				return false
+			}
+		}, time.Second, 10*time.Millisecond)
+		require.GreaterOrEqual(t, attempts.Load(), int32(4))
 		s.Close()
-		close(attempts)
 
 		s.cacheInfo.mu.Lock()
 		_, exists := s.cacheInfo.LastUpdate["error"]
