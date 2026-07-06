@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
@@ -38,6 +39,7 @@ type BackgroundWatcher struct {
 	logger    *zap.Logger
 	cacheInfo *cacheInfoLocked
 	done      chan struct{}
+	workWg    *sync.WaitGroup
 
 	maxRetries uint64
 }
@@ -49,6 +51,7 @@ func NewBackgroundWatcher(options ...BackgroundWatcherOption) *BackgroundWatcher
 		logger:    zap.NewNop(),
 		cacheInfo: newCacheInfoLocked(),
 		done:      make(chan struct{}),
+		workWg:    new(sync.WaitGroup),
 
 		maxRetries: defaultMaxRetries,
 	}
@@ -89,7 +92,6 @@ func (w *BackgroundWatcher) RunUpdates(conf []*UpdateConfig, once bool) error {
 // RunUpdate runs cache update in background or one time.
 func (w *BackgroundWatcher) RunUpdate(conf *UpdateConfig, once bool) error {
 	operation := w.monitoredUpdate(conf.Name, conf.Operation)
-
 	if conf.WarmUp || once {
 		if err := operation(); err != nil {
 			return fmt.Errorf("failed to warm up cache: %w", err)
@@ -110,7 +112,7 @@ func (w *BackgroundWatcher) RunUpdate(conf *UpdateConfig, once bool) error {
 		w.logger.Error("failed to update cache, retrying", zap.Error(err), zap.Duration("next", t))
 	}
 
-	go func() {
+	w.workWg.Go(func() {
 		tick := time.NewTicker(conf.Every)
 		defer tick.Stop()
 
@@ -125,7 +127,7 @@ func (w *BackgroundWatcher) RunUpdate(conf *UpdateConfig, once bool) error {
 				}
 			}
 		}
-	}()
+	})
 
 	return nil
 }
@@ -171,7 +173,7 @@ func (w *BackgroundWatcher) RunGroupUpdate(conf GroupUpdateConfig, once bool) er
 		w.logger.Error("failed to update group cache, retrying", zap.Error(err), zap.Duration("next", t))
 	}
 
-	go func() {
+	w.workWg.Go(func() {
 		tick := time.NewTicker(conf.Every)
 		defer tick.Stop()
 
@@ -189,7 +191,7 @@ func (w *BackgroundWatcher) RunGroupUpdate(conf GroupUpdateConfig, once bool) er
 				}
 			}
 		}
-	}()
+	})
 
 	return nil
 }
@@ -208,6 +210,7 @@ func (w *BackgroundWatcher) DebugInfo() (json.RawMessage, error) {
 // releasing the resources.
 func (w *BackgroundWatcher) Close() {
 	close(w.done)
+	w.workWg.Wait()
 }
 
 func (w *BackgroundWatcher) monitoredUpdate(cacheName string, op UpdateFn) UpdateFn {
